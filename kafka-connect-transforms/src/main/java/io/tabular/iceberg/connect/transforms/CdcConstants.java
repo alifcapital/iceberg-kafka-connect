@@ -23,6 +23,8 @@ public interface CdcConstants {
   String OP_INSERT = "I";
   String OP_UPDATE = "U";
   String OP_DELETE = "D";
+  // TRUNCATE of the source table: carries no row, no key and no before/after image
+  String OP_TRUNCATE = "T";
 
   String COL_CDC = "_cdc";
   String COL_OP = "op";

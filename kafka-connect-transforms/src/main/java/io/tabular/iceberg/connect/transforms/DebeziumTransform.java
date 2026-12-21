@@ -61,6 +61,9 @@ public class DebeziumTransform<R extends ConnectRecord<R>> implements Transforma
   // schemas built from them are cached by instance. Bounded so that schema churn cannot leak.
   private static final int SCHEMA_CACHE_SIZE = 1024;
 
+  // TRUNCATE events carry no row, so their value holds only the CDC fields
+  private static final Schema EMPTY_PAYLOAD_SCHEMA = SchemaBuilder.struct().build();
+
   private String cdcTargetPattern;
   private final SchemaCache cdcSchemas = new SchemaCache();
   private final SchemaCache updatedSchemas = new SchemaCache();
@@ -96,7 +99,11 @@ public class DebeziumTransform<R extends ConnectRecord<R>> implements Transforma
     Struct beforeImage = null;
     Schema beforeImageSchema = null;
 
-    if (op.equals(CdcConstants.OP_DELETE)) {
+    if (op.equals(CdcConstants.OP_TRUNCATE)) {
+      // before and after are null, the data columns are left out of the value
+      payload = null;
+      payloadSchema = EMPTY_PAYLOAD_SCHEMA;
+    } else if (op.equals(CdcConstants.OP_DELETE)) {
       payload = value.getStruct("before");
       payloadSchema = value.schema().field("before").schema();
     } else {
@@ -171,7 +178,10 @@ public class DebeziumTransform<R extends ConnectRecord<R>> implements Transforma
 
     Object payload;
     Object beforeImage = null;
-    if (op.equals(CdcConstants.OP_DELETE)) {
+    if (op.equals(CdcConstants.OP_TRUNCATE)) {
+      // before and after are null, the data columns are left out of the value
+      payload = Maps.newHashMap();
+    } else if (op.equals(CdcConstants.OP_DELETE)) {
       payload = value.get("before");
     } else {
       payload = value.get("after");
@@ -224,6 +234,8 @@ public class DebeziumTransform<R extends ConnectRecord<R>> implements Transforma
         return CdcConstants.OP_UPDATE;
       case "d":
         return CdcConstants.OP_DELETE;
+      case "t":
+        return CdcConstants.OP_TRUNCATE;
       case "m":
         return null; // Message events are skipped
       default:
