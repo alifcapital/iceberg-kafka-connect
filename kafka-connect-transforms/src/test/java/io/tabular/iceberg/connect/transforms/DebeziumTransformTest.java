@@ -24,7 +24,9 @@ import java.math.BigDecimal;
 import java.time.Instant;
 import java.util.Map;
 import org.apache.iceberg.relocated.com.google.common.collect.ImmutableMap;
+import org.apache.iceberg.relocated.com.google.common.collect.Maps;
 import org.apache.kafka.connect.data.Decimal;
+import org.apache.kafka.connect.data.Field;
 import org.apache.kafka.connect.data.Schema;
 import org.apache.kafka.connect.data.SchemaBuilder;
 import org.apache.kafka.connect.data.Struct;
@@ -113,6 +115,66 @@ public class DebeziumTransformTest {
       assertThat(cdcMetadata.get("source")).isEqualTo("schema.tbl");
       assertThat(cdcMetadata.get("target")).isEqualTo("schema_x.tbl_x");
       assertThat(cdcMetadata.get("key")).isInstanceOf(Struct.class);
+    }
+  }
+
+  @Test
+  public void testTruncateWithSchema() {
+    try (DebeziumTransform<SinkRecord> smt = new DebeziumTransform<>()) {
+      smt.configure(ImmutableMap.of("cdc.target.pattern", "{db}_x.{table}_x"));
+
+      // Debezium sends a TRUNCATE without a key and with null before and after images
+      Struct source =
+          new Struct(SOURCE_SCHEMA)
+              .put("db", "db")
+              .put("schema", "schema")
+              .put("table", "tbl")
+              .put("ts_ms", System.currentTimeMillis());
+      Struct event =
+          new Struct(VALUE_SCHEMA)
+              .put("op", "t")
+              .put("ts_ms", System.currentTimeMillis())
+              .put("source", source);
+      SinkRecord record = new SinkRecord("server.schema.tbl", 0, null, null, VALUE_SCHEMA, event, 3);
+
+      SinkRecord result = smt.apply(record);
+      Struct value = (Struct) result.value();
+
+      // no data columns: the source table's NOT NULL columns have no value to hold
+      assertThat(value.schema().fields())
+          .extracting(Field::name)
+          .containsExactly("_cdc_op", "_cdc_tsms", "_cdc");
+      assertThat(value.get("_cdc_op")).isEqualTo("T");
+      Struct cdcMetadata = value.getStruct("_cdc");
+      assertThat(cdcMetadata.get("op")).isEqualTo("T");
+      assertThat(cdcMetadata.get("source")).isEqualTo("schema.tbl");
+      assertThat(cdcMetadata.get("target")).isEqualTo("schema_x.tbl_x");
+      assertThat(cdcMetadata.get("offset")).isEqualTo(3L);
+      assertThat(cdcMetadata.schema().field("key")).isNull();
+    }
+  }
+
+  @Test
+  @SuppressWarnings("unchecked")
+  public void testTruncateSchemaless() {
+    try (DebeziumTransform<SinkRecord> smt = new DebeziumTransform<>()) {
+      smt.configure(ImmutableMap.of("cdc.target.pattern", "{db}_x.{table}_x"));
+
+      Map<String, Object> event = Maps.newHashMap();
+      event.put("op", "t");
+      event.put("ts_ms", System.currentTimeMillis());
+      event.put("source", ImmutableMap.of("db", "db", "schema", "schema", "table", "tbl"));
+      event.put("before", null);
+      event.put("after", null);
+      SinkRecord record = new SinkRecord("topic", 0, null, null, null, event, 3);
+
+      SinkRecord result = smt.apply(record);
+      Map<String, Object> value = (Map<String, Object>) result.value();
+
+      assertThat(value).containsOnlyKeys("_cdc");
+      Map<String, Object> cdcMetadata = (Map<String, Object>) value.get("_cdc");
+      assertThat(cdcMetadata.get("op")).isEqualTo("T");
+      assertThat(cdcMetadata.get("target")).isEqualTo("schema_x.tbl_x");
     }
   }
 

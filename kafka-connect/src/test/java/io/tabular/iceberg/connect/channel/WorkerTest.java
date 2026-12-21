@@ -27,6 +27,9 @@ import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 import io.tabular.iceberg.connect.IcebergSinkConfig;
@@ -123,6 +126,53 @@ public class WorkerTest {
     // retrying the record would duplicate it in db.ok
     assertThatThrownBy(() -> worker.write(records(1259220L, 1259221L)))
         .isInstanceOf(RecordConversionException.class);
+  }
+
+  @Test
+  public void testTruncateCommitsRecordsBeforeItThenFails() {
+    IcebergSinkConfig config = mock(IcebergSinkConfig.class);
+    when(config.tables()).thenReturn(ImmutableList.of(TABLE_NAME));
+    IcebergWriterFactory writerFactory = failingAtOffsetWriterFactory(-1L);
+    Writer worker = new Worker(config, writerFactory);
+
+    // I, T, I: the insert before the TRUNCATE is committed, the one after it is not consumed
+    List<SinkRecord> records =
+        ImmutableList.of(cdcRecord(10L, "I"), cdcRecord(11L, "T"), cdcRecord(12L, "I"));
+    assertThatCode(() -> worker.write(records)).doesNotThrowAnyException();
+
+    assertThat(worker.madeProgress()).isTrue();
+    assertThat(worker.deferredFailure())
+        .isInstanceOf(RecordConversionException.class)
+        .hasMessageContaining("TRUNCATE of source table public.tbl")
+        .hasMessageContaining("offset: 11");
+    Committable committable = worker.committable();
+    assertThat(committable.writerResults()).hasSize(1);
+    // the TRUNCATE is the next record to consume, so the task fails on it again after a restart
+    assertThat(committable.offsetsByTopicPartition().get(SRC_TP).offset()).isEqualTo(11L);
+    // the TRUNCATE never reaches a table writer
+    verify(writerFactory, times(1))
+        .createWriter(any(), argThat(rec -> rec.kafkaOffset() == 10L), anyBoolean());
+  }
+
+  @Test
+  public void testTruncateFirstFailsWithoutProgress() {
+    IcebergSinkConfig config = mock(IcebergSinkConfig.class);
+    when(config.tables()).thenReturn(ImmutableList.of(TABLE_NAME));
+    IcebergWriterFactory writerFactory = failingAtOffsetWriterFactory(-1L);
+    Writer worker = new Worker(config, writerFactory);
+
+    worker.write(ImmutableList.of(cdcRecord(11L, "T"), cdcRecord(12L, "I")));
+
+    // nothing to commit before it: the task fails on it right away
+    assertThat(worker.madeProgress()).isFalse();
+    assertThat(worker.deferredFailure()).isInstanceOf(RecordConversionException.class);
+    verifyNoInteractions(writerFactory);
+  }
+
+  private static SinkRecord cdcRecord(long offset, String op) {
+    Map<String, Object> cdc = ImmutableMap.of("op", op, "source", "public.tbl");
+    return new SinkRecord(
+        SRC_TOPIC_NAME, 0, null, null, null, ImmutableMap.of("_cdc", cdc), offset);
   }
 
   private static List<SinkRecord> records(long fromOffset, long toOffset) {

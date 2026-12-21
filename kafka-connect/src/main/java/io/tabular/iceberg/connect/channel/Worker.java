@@ -37,6 +37,7 @@ import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.relocated.com.google.common.annotations.VisibleForTesting;
 import org.apache.iceberg.relocated.com.google.common.collect.Maps;
 import org.apache.kafka.common.TopicPartition;
+import org.apache.kafka.connect.data.Struct;
 import org.apache.kafka.connect.sink.SinkRecord;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -45,6 +46,11 @@ import org.slf4j.LoggerFactory;
 class Worker implements Writer, AutoCloseable {
 
   private static final Logger LOG = LoggerFactory.getLogger(Worker.class);
+  // set by DebeziumTransform, see CdcConstants in the transforms module
+  private static final String CDC_FIELD = "_cdc";
+  private static final String CDC_OP_FIELD = "op";
+  private static final String CDC_SOURCE_FIELD = "source";
+  private static final String OP_TRUNCATE = "T";
   private final IcebergSinkConfig config;
   private final IcebergWriterFactory writerFactory;
   private final Map<String, RecordWriter> writers;
@@ -132,6 +138,7 @@ class Worker implements Writer, AutoCloseable {
     TopicPartition topicPartition = new TopicPartition(record.topic(), record.kafkaPartition());
     tablesWrittenForRecord = 0;
     try {
+      failOnTruncate(record);
       if (config.dynamicTablesEnabled()) {
         routeRecordDynamically(record);
       } else {
@@ -152,6 +159,40 @@ class Worker implements Writer, AutoCloseable {
     // so increment the record offset by one
     dataOffsets.put(topicPartition, new Offset(record.kafkaOffset() + 1, record.timestamp()));
     madeProgress = true;
+  }
+
+  // A TRUNCATE carries no rows, so neither the CDC nor the upsert table can follow it: the
+  // records before it are committed and the task then fails on it, to be handled by hand.
+  private static void failOnTruncate(SinkRecord record) {
+    Object cdc = cdcMetadata(record.value());
+    if (cdc == null || !OP_TRUNCATE.equals(field(cdc, CDC_OP_FIELD))) {
+      return;
+    }
+    throw new RecordConversionException(
+        String.format(
+            "TRUNCATE of source table %s at topic: %s, partition: %d, offset: %d. The records "
+                + "before it are committed, the task fails on it until it is handled by hand",
+            field(cdc, CDC_SOURCE_FIELD),
+            record.topic(),
+            record.kafkaPartition(),
+            record.kafkaOffset()),
+        null);
+  }
+
+  private static Object cdcMetadata(Object value) {
+    Object cdc = field(value, CDC_FIELD);
+    return cdc instanceof Struct || cdc instanceof Map ? cdc : null;
+  }
+
+  // null when the field is missing, Struct.get would throw
+  private static Object field(Object value, String name) {
+    if (value instanceof Struct) {
+      Struct struct = (Struct) value;
+      return struct.schema().field(name) == null ? null : struct.get(name);
+    } else if (value instanceof Map) {
+      return ((Map<?, ?>) value).get(name);
+    }
+    return null;
   }
 
   private void routeRecordStatically(SinkRecord record) {
